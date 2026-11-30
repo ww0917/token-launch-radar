@@ -39,12 +39,12 @@
   // The model, recomputed in the page from the snapshot figures, so the
   // page's code and the board's data are visibly the same arithmetic.
   function impliedOf(row, model) {
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor,
-      row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = 1 + (growth / 100) * model.growth_weight;
+    var growth = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+    var growthMult = 1 + model.growth_weight * (growth >= 0 ? 1 : -1) *
+      (Math.log1p(Math.min(Math.abs(growth), model.growth_cap)) / Math.log1p(model.growth_cap));
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
-    var ageMult = model.age_floor + (Math.min(Math.max(age, 0), model.age_days) / model.age_days) * model.age_range;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * ageMult));
+    var ageMult = model.age_floor + model.age_gain * (1 - Math.exp(-Math.max(age, 0) / model.age_scale_days));
+    return Math.max(1, Math.round(row.tvl_usd * row.category_multiplier * growthMult * ageMult * row.chain_multiplier));
   }
 
   // The farm plan is the same derivation main.ts writes to board.json:
@@ -248,10 +248,16 @@
   }
   function modelPanelHtml() {
     var m = DATA.model;
+    var p = DATA.pricing || { overall_multiple: 0, category_multiples: {} };
+    var cats = Object.keys(p.category_multiples).sort(function (a, b) { return p.category_multiples[b] - p.category_multiples[a]; });
+    var rows = cats.map(function (c) {
+      return '<tr><td>' + esc(c) + '</td><td class="num">' + p.category_multiples[c].toFixed(3) + '</td></tr>';
+    }).join('');
     return '<section class="panel model"><h2>How implied value is computed</h2>' +
       '<p class="sub">One function scores every protocol. No name is special-cased, and no row is hand-picked.</p>' +
-      '<div class="formula">implied = round( tvl_usd x ' + m.base_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.age_floor + ' + min(age_days, ' + m.age_days + ') / ' + m.age_days + ' x ' + m.age_range + ') )</div>' +
-      '<p>TVL and seven-day growth come from the snapshot. The growth term is clamped hard on purpose: the snapshot\u2019s largest weekly print is over +4,000%, and no single week should quadruple a valuation. Age is the time since the protocol was first listed — the best record of how long it has run with no token — and it rises over four years; an unlisted age uses ' + m.unknown_age_days + ' days.</p>' +
+      '<div class="formula">implied = round( tvl_usd x category multiple x growth multiplier x age multiplier x chain multiplier )</div>' +
+      '<p>The category multiple is the market\u2019s own pricing, read off this snapshot: the median market cap / TVL of the live-token protocols in the same category, shrunk toward the snapshot\u2019s overall live median (' + p.overall_multiple.toFixed(3) + ') so a three-protocol category cannot dictate a multiple on its own. A category with fewer than three live comps takes the overall median. Growth is the seven-day move, log-scaled so +10% and +100% separate while the snapshot\u2019s +4,448% week cannot quadruple a valuation. Age is the time since first listing, saturating over about a year: a year with no token is a bigger deferred-launch overhang than three months, but the fifth year adds little over the second. Each extra chain adds ' + (m.chain_bonus * 100) + '%.</p>' +
+      '<table class="multiples"><caption>Category multiples, from this snapshot\u2019s live-token protocols</caption><thead><tr><th scope="col">Category</th><th scope="col" class="num">Multiple</th></tr></thead><tbody>' + rows + '</tbody></table>' +
       '<p>The early radar is every pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown. Wrapped, staked and bridged products are left out of the ranking entirely: WBTC, staked ETH and bridged stablecoins record no token of their own, but each is a product of a token that already trades, so ranking them would rank launches that already happened.</p>' +
       '</section>';
   }
@@ -287,8 +293,10 @@
       '<div><span>TVL</span><b>' + fmtUsd(row.tvl_usd) + '</b></div>' +
       '<div><span>Seven-day growth</span><b>' + fmtPct(row.change_7d) + '</b></div>' +
       '<div><span>Age with no token</span><b>' + fmtAge(row.age_days) + '</b></div>' +
-      '<div><span>Growth multiplier</span><b>' + row.growth_multiplier + '</b></div>' +
-      '<div><span>Age multiplier</span><b>' + row.age_multiplier + '</b></div>' +
+      '<div><span>Growth multiplier</span><b>' + (+row.growth_multiplier).toFixed(4) + '</b></div>' +
+      '<div><span>Age multiplier</span><b>' + (+row.age_multiplier).toFixed(4) + '</b></div>' +
+      '<div><span>Category multiple</span><b>' + (+row.category_multiplier).toFixed(4) + '</b></div>' +
+      '<div><span>Chain multiplier</span><b>' + (+row.chain_multiplier).toFixed(4) + '</b></div>' +
       '<div><span>Implied value</span><b>' + fmtUsd(row.implied_value_usd) + '</b></div>' +
       '</div><p class="sub note">Model ' + esc(DATA.model_version) + ': the page recomputes this row as ' + fmtUsd(recomputed) +
       (recomputed === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') +

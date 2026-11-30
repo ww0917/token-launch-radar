@@ -1,4 +1,4 @@
-// Token Radar model "radar-2": snapshot in, ranked board out.
+// Token Radar model "radar-3": snapshot in, ranked board out.
 //
 // The board ranks every pre-token protocol the snapshot can score — the
 // watchlist is the floor, and the early radar is every other rankable
@@ -11,19 +11,31 @@
 //
 // Implied value uses only the snapshot's own figures:
 //
-//   base      = tvl_usd x 0.30
-//   growth    = clamp(change_7d, -50, +100) per cent
-//   growthMul = 1 + 0.6 x growth / 100
-//   ageMul    = 0.55 + 0.45 x min(age_days, 1460) / 1460   (unknown age: 365)
-//   implied   = max(1, round(base x growthMul x ageMul))
+//   catMult   = the category's live multiple: the median mcap_usd / tvl_usd
+//               of the live-token protocols in the same category, shrunk
+//               toward the snapshot's overall live median in log space
+//               (weight n / (n + 3)); a category with fewer than 3 live
+//               comps, or a null category, takes the overall median
+//   growthMult = 1 + 0.9 x sign(g) x log1p(min(|g|, 300)) / log1p(300),
+//               where g is change_7d in per cent (null counts as 0)
+//   ageMult   = 0.5 + 0.8 x (1 - exp(-age_days / 365))  (unknown age: 365)
+//   chainMult = 1 + 0.04 x min(chains - 1, 5), at least 1
+//   implied   = max(1, round(tvl_usd x catMult x growthMult x ageMult x chainMult))
 //
-// Why these shapes: a 7-day move is a noisy week, so the growth term is
-// clamped hard — the snapshot's largest weekly print is +4448%, and no
-// single week should quadruple a valuation. Age is the record of how long
-// a protocol has run with no token; it rises over four years, because a
-// launch that has been deferred for years is a bigger overhang than a
-// three-month-old protocol's. No name is ever special-cased: one function
-// scores every row, and the dashboard recomputes it in the open.
+// Why these shapes: the multiple is the market's own pricing, read off the
+// live-token protocols in this same snapshot — a DEX's token trades at a
+// different multiple of TVL than a bridge's, and the board should price
+// pre-token protocols the way the market prices their live peers, not at
+// one flat 0.30 for everything. Shrinking toward the overall median keeps
+// a three-protocol category from dictating a multiple on its own. Growth
+// is log-scaled because a 7-day move is a noisy week: +10% and +100% must
+// separate, but the snapshot's largest weekly print is +4448% and no
+// single week should quadruple a valuation. Age saturates over about a
+// year: a protocol that has run a year with no token carries a bigger
+// deferred-launch overhang than a three-month-old one, but the fifth year
+// adds little over the second. Chains add a small reach premium. No name
+// is ever special-cased: one function scores every row, and the dashboard
+// recomputes it in the open.
 
 /** One protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -50,29 +62,37 @@ export interface Snapshot {
 
 /** The model's constants, as the dashboard states them. */
 export interface ModelConstants {
-  base_multiple: number;
   growth_weight: number;
-  growth_floor: number;
   growth_cap: number;
   age_floor: number;
-  age_range: number;
-  age_days: number;
+  age_gain: number;
+  age_scale_days: number;
   unknown_age_days: number;
+  chain_bonus: number;
+  chain_max: number;
+  shrink_k: number;
 }
 
 export const MODEL: ModelConstants = {
-  base_multiple: 0.3,
-  growth_weight: 0.6,
-  growth_floor: -50,
-  growth_cap: 100,
-  age_floor: 0.55,
-  age_range: 0.45,
-  age_days: 1460,
+  growth_weight: 0.9,
+  growth_cap: 300,
+  age_floor: 0.5,
+  age_gain: 0.8,
+  age_scale_days: 365,
   unknown_age_days: 365,
+  chain_bonus: 0.04,
+  chain_max: 5,
+  shrink_k: 3,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
+
+/** The market pricing the snapshot itself carries: the overall live multiple and one multiple per category with enough live comps. */
+export interface ModelPricing {
+  overall_multiple: number;
+  category_multiples: Record<string, number>;
+}
 
 /** How many live-token protocols the Live tab carries, by market cap. */
 export const LIVE_ROWS = 30;
@@ -101,10 +121,11 @@ export interface BoardRow {
   age_days: number | null;
   implied_value_usd: number;
   model: {
-    base_multiple: number;
+    category_multiplier: number;
     growth_pct: number;
     growth_multiplier: number;
     age_multiplier: number;
+    chain_multiplier: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -123,8 +144,10 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  category_multiplier: number;
   growth_multiplier: number;
   age_multiplier: number;
+  chain_multiplier: number;
 }
 
 /** A live-token protocol, shown at its market cap, not a model's value. */
@@ -145,6 +168,7 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  pricing: ModelPricing;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -177,20 +201,75 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The multipliers and implied value one protocol gets under `model`. */
+/** The median of a sorted array, or `fallback` when it is empty. */
+function medianSorted(sorted: number[], fallback: number): number {
+  if (sorted.length === 0) return fallback;
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/**
+ * The market pricing this snapshot carries. For every category with at
+ * least 3 live-token protocols, the multiple is the median mcap/TVL of
+ * those live protocols, shrunk toward the snapshot's overall live median
+ * in log space (weight n / (n + shrink_k)); a category with fewer live
+ * comps, or a null category, takes the overall median. Nothing here is a
+ * hand-written multiple: the same snapshot the board scores prices it.
+ */
+export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): ModelPricing {
+  const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.tvl_usd > 0);
+  const all = live.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
+  const overall = medianSorted(all, 0.17);
+  const logOverall = Math.log(Math.max(overall, 1e-6));
+  const byCategory = new Map<string, number[]>();
+  for (const p of live) {
+    const list = byCategory.get(p.category ?? '');
+    if (list === undefined) byCategory.set(p.category ?? '', [p.mcap_usd! / p.tvl_usd]);
+    else list.push(p.mcap_usd! / p.tvl_usd);
+  }
+  const multiples: Record<string, number> = {};
+  for (const [category, ratios] of [...byCategory.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (category === '' || ratios.length < 3) continue;
+    const sorted = [...ratios].sort((a, b) => a - b);
+    const med = medianSorted(sorted, overall);
+    const w = ratios.length / (ratios.length + model.shrink_k);
+    multiples[category] = Math.exp(w * Math.log(Math.max(med, 1e-6)) + (1 - w) * logOverall);
+  }
+  return { overall_multiple: overall, category_multiples: multiples };
+}
+
+/** The multipliers and implied value one protocol gets under `model` and `pricing`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
-): { implied: number; growthPct: number; growthMult: number; ageMult: number; age: number | null } {
+  pricing: ModelPricing,
+): {
+  implied: number;
+  growthPct: number;
+  growthMult: number;
+  ageMult: number;
+  age: number | null;
+  catMult: number;
+  chainMult: number;
+} {
   const age = ageDays(asOf, protocol.listed_at);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, finite(protocol.change_7d, 0)));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
+  const catMult =
+    protocol.category !== null && protocol.category in pricing.category_multiples
+      ? pricing.category_multiples[protocol.category]!
+      : pricing.overall_multiple;
+  const g = finite(protocol.change_7d, 0);
+  const growthPct = g;
+  const growthMult =
+    1 + model.growth_weight * Math.sign(g) * (Math.log1p(Math.min(Math.abs(g), model.growth_cap)) / Math.log1p(model.growth_cap));
   const ageForModel = age ?? model.unknown_age_days;
-  const ageMult =
-    model.age_floor + (Math.min(Math.max(ageForModel, 0), model.age_days) / model.age_days) * model.age_range;
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * model.base_multiple * growthMult * ageMult));
-  return { implied, growthPct, growthMult, ageMult, age };
+  const ageMult = model.age_floor + model.age_gain * (1 - Math.exp(-Math.max(ageForModel, 0) / model.age_scale_days));
+  const chainMult = 1 + model.chain_bonus * Math.min(Math.max(protocol.chains.length - 1, 0), model.chain_max);
+  const implied = Math.max(
+    1,
+    Math.round(protocol.tvl_usd * catMult * growthMult * ageMult * chainMult),
+  );
+  return { implied, growthPct, growthMult, ageMult, age, catMult, chainMult };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -235,10 +314,12 @@ export function isRankable(p: SnapshotProtocol): boolean {
 const bySlug = (protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> =>
   new Map(protocols.map((p) => [p.slug, p]));
 
-const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
-
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+export function buildBoard(
+  snapshot: Snapshot,
+  model: ModelConstants = MODEL,
+  pricing: ModelPricing = categoryMultiples(snapshot, model),
+): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug it names, even one the snapshot
@@ -255,7 +336,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model);
+    const v = impliedValue(p, snapshot.as_of, model, pricing);
     return { p, ...v };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -275,10 +356,11 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     age_days: s.age,
     implied_value_usd: s.implied,
     model: {
-      base_multiple: model.base_multiple,
+      category_multiplier: s.catMult,
       growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      age_multiplier: round4(s.ageMult),
+      growth_multiplier: s.growthMult,
+      age_multiplier: s.ageMult,
+      chain_multiplier: s.chainMult,
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
@@ -449,14 +531,17 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    category_multiplier: row.model.category_multiplier,
     growth_multiplier: row.model.growth_multiplier,
     age_multiplier: row.model.age_multiplier,
+    chain_multiplier: row.model.chain_multiplier,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const pricing = categoryMultiples(snapshot, model);
+  const board = buildBoard(snapshot, model, pricing);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
@@ -465,6 +550,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
+    pricing,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,

@@ -118,6 +118,10 @@ th .num, td.num { text-align: right; }
 }
 .model p { color: var(--ink-soft); max-width: 88ch; }
 .model p + p { margin-top: 6px; }
+.model table.multiples { margin: 12px 0 6px; border-collapse: collapse; font-size: 13.5px; }
+.model table.multiples caption { text-align: left; font-weight: 650; margin-bottom: 6px; color: var(--ink); }
+.model table.multiples th, .model table.multiples td { padding: 3px 18px 3px 0; text-align: left; font-weight: 400; }
+.model table.multiples th.num, .model table.multiples td.num { text-align: right; font-family: var(--font-num); }
 .foot { margin-top: 20px; color: var(--muted); font-size: 12.5px; max-width: 90ch; }
 
 dialog.detail {
